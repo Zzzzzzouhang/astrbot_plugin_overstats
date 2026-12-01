@@ -37,6 +37,8 @@ class UrlSendResult:
     total: int
     sent: int
     error: str = ""
+    # 失败图片的序号（1 起），供调用方精确清理「已成功投递」的本地文件
+    failed: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -183,7 +185,8 @@ async def send_images_by_url(
         *(_send_one(index, url) for index, url in enumerate(urls, start=1)),
         return_exceptions=True,
     )
-    errors = [str(result) for result in results if isinstance(result, BaseException)]
+    failed = tuple(i for i, result in enumerate(results, start=1) if isinstance(result, BaseException))
+    errors = [str(results[i - 1]) for i in failed]
     sent = total - len(errors)
     total_ms = int((time.monotonic() - started) * 1000)
     tag = f"[{label}]" if label else ""
@@ -206,4 +209,4 @@ async def send_images_by_url(
             f"[Overstats] URL 直传{tag} {who}{total}/{total} 张成功, total={total_ms}ms, "
             f"平均={total_ms // max(1, total)}ms/张, 并发={concurrency}"
         )
-    return UrlSendResult(total, sent, "; ".join(errors))
+    return UrlSendResult(total, sent, "; ".join(errors), failed)

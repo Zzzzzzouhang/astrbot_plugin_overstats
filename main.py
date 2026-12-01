@@ -53,7 +53,7 @@ try:
     )
     from .core.platform.astrbot import AstrBotPlatformAdapter
     from .core.platform.media_url import MediaURLServer
-    from .core.platform.qq_url_sender import send_images_by_url
+    from .core.platform.qq_url_sender import UrlSendResult, send_images_by_url
 except ImportError:  # 插件作为顶层模块加载时
     from core.domain import (  # type: ignore[no-redef]
         GET_IMAGE_TAG,
@@ -77,15 +77,15 @@ except ImportError:  # 插件作为顶层模块加载时
     )
     from core.platform.astrbot import AstrBotPlatformAdapter  # type: ignore[no-redef]
     from core.platform.media_url import MediaURLServer  # type: ignore[no-redef]
-    from core.platform.qq_url_sender import send_images_by_url  # type: ignore[no-redef]
+    from core.platform.qq_url_sender import UrlSendResult, send_images_by_url  # type: ignore[no-redef]
 
 # OW 开庭模块（独立封装，避免主文件臃肿）
 try:
     from .deploy.ow.court import CourtManager
-    from .deploy.ow.shiqu import ShiquManager
+    from .deploy.ow.shiqu import _SHIQU_CACHE_COMMAND, ShiquManager
 except ImportError:
     from deploy.ow.court import CourtManager  # type: ignore[no-redef]
-    from deploy.ow.shiqu import ShiquManager  # type: ignore[no-redef]
+    from deploy.ow.shiqu import _SHIQU_CACHE_COMMAND, ShiquManager  # type: ignore[no-redef]
 
 # 监控模块
 try:
@@ -288,7 +288,17 @@ class OverstatsPlugin(Star):
     # 群聊回复超时预警与图片缓存（QQ 回复消息 msg_id 5 分钟过期防护）
     _REPLY_MSG_ID_TTL = 300                       # QQ 回复消息 msg_id 过期时间（秒）
     _TIMEOUT_WARN_BEFORE = 290                    # 4分50秒：仍未返回则主动预警
-    _IMAGE_CACHE_TTL = 86400                       # 生成图片本地缓存保留时长（24 小时）
+    _IMAGE_CACHE_TTL = 86400                       # 发送失败图片的本地保留时长（24 小时）；发送成功即删
+    # 豁免「发出即删」的指令：这些图片是「是区吗结果 / 上次结果」的本地复用来源，
+    # 删掉会让每次取图都打回后端 use_db=true 重渲染（630~900s 预算），故仍按 TTL 保留。
+    # 取值复用 shiqu 模块的缓存标记，避免两处口径漂移。
+    _IMAGE_CACHE_KEEP_COMMANDS = frozenset({_SHIQU_CACHE_COMMAND})
+    # 发送探针（见 _install_send_probe）：AstrBot 的 RespondStage 对 event.send() 的异常
+    # 只 logger.error 不重抛，插件侧 try/except 收不到失败信号，会把「其实没发出去」的图
+    # 当成功删掉。故在 event 实例上包一层 send，失败时先记 extra 再原样重抛。
+    # 注意 after_message_sent 钩子不能替代：发送失败被吞后它同样会触发。
+    _SEND_PROBE_FLAG = '_ow_send_probe_installed'
+    _SEND_FAILED_EXTRA = '_ow_send_failed'
     # 「大神对局 英雄」筛选的上下文有效期：5 分钟内直接发数字按该英雄定位，
     # 超时或重新发不带英雄的「大神对局」即失效。纯内存 + TTL，不落盘。
     _MATCH_HERO_CONTEXT_TTL = 300
@@ -1210,6 +1220,87 @@ class OverstatsPlugin(Star):
         """清理全局图片缓存索引中过期或文件已缺失的条目（每日定时调用）。"""
         self._image_cache_service.prune_all(now_ts)
 
+    @classmethod
+    def _install_send_probe(cls, event: AstrMessageEvent) -> None:
+        """给 event.send 装失败探针（幂等，同一次事件只装一次）。
+
+        框架侧事实：RespondStage 对每个 event.send() 都 `try/except Exception` + 只记日志，
+        handler 里的 `except Exception` 永远收不到发送失败；after_message_sent 钩子也在
+        失败后照常触发，同样不能当成功信号。因此只能自己包一层拿回执：失败写 extra 后
+        原样重抛，不影响框架的既有行为（它照样吞掉并继续下一个阶段）。
+
+        安装失败（实例不允许赋值等）时静默回退，退化为「按发送流程结束即视为成功」。
+        """
+        try:
+            if event.get_extra(cls._SEND_PROBE_FLAG):
+                return
+            original = event.send
+        except Exception:
+            return
+
+        async def _probed(*args, **kwargs):
+            try:
+                return await original(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    event.set_extra(cls._SEND_FAILED_EXTRA, f'{type(exc).__name__}: {exc}')
+                except Exception:
+                    pass
+                raise
+
+        try:
+            event.send = _probed  # type: ignore[method-assign]
+            event.set_extra(cls._SEND_PROBE_FLAG, True)
+        except Exception as e:
+            logger.debug(f'[Overstats] 发送探针安装失败，回退默认判定: {e}')
+
+    @classmethod
+    def _send_failure(cls, event: AstrMessageEvent) -> str:
+        """本事件内是否发生过发送失败；返回失败原因，空串表示没有失败记录。"""
+        try:
+            return str(event.get_extra(cls._SEND_FAILED_EXTRA) or '')
+        except Exception:
+            return ''
+
+    async def _discard_after_send(self, event: AstrMessageEvent, paths, command: str = '') -> None:
+        """发送流程结束后清理本地图片：探针记录过失败就不删，保留给「获取图片」取回。"""
+        reason = self._send_failure(event)
+        if reason:
+            logger.warning(f'[Overstats] 图片未成功送达，已保留本地缓存供「获取图片」取回: {reason}')
+            return
+        await self._discard_sent_images(self._user_key(event), paths, command)
+
+    async def _discard_sent_images(self, user_key: str, paths, command: str = '') -> None:
+        """图片已成功投递：立即删除本地文件并移除缓存索引，不再保留。
+
+        正常路径经 _discard_after_send 调用（先确认送达再落到这里，未送达则整批保留）。
+        本地缓存由此从「保存 24 小时」变为「仅留存发送失败的」，磁盘不再随指令量累积。
+
+        command 命中 _IMAGE_CACHE_KEEP_COMMANDS 时豁免：该类图片还要被「结果」类指令
+        反复复用，删掉会把每次取图都变成一次后端重渲染。
+        """
+        if command in self._IMAGE_CACHE_KEEP_COMMANDS:
+            return
+        targets = [str(p) for p in paths if p]
+        if not targets:
+            return
+        try:
+            self._image_cache_service.remove(user_key, targets)
+        except Exception as e:
+            logger.warning(f'[Overstats] 清理已发送图片索引失败: {e}')
+
+        def _unlink() -> None:
+            for p in targets:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError as e:
+                    logger.debug(f'[Overstats] 删除已发送图片失败: {p} ({e})')
+
+        try:
+            await asyncio.to_thread(_unlink)
+        except Exception as e:
+            logger.warning(f'[Overstats] 删除已发送图片文件失败: {e}')
+
     def _violation_ban_path(self) -> Path:
         return self.plugin_data_dir / self._VIOLATION_BAN_FILE
 
@@ -1849,12 +1940,12 @@ class OverstatsPlugin(Star):
         command: str,
         *,
         force: bool = False,
-        record_cache: bool = True,
-    ) -> bool:
-        """尝试以 URL 直传发送图片；返回 True 表示调用方无需再走原生链路。
+    ) -> UrlSendResult | None:
+        """尝试以 URL 直传发送图片；返回投递结果，None 表示调用方仍需走原生链路。
 
-        返回 False 的任一情形（调用方据此回退 base64）：开关未开、非 QQ 官方平台、
-        静态服务未就绪、全部上传失败。部分成功也返回 True，避免重复发送。
+        返回 None 的任一情形（调用方据此回退 base64）：开关未开、非 QQ 官方平台、
+        静态服务未就绪、全部上传失败。部分成功也返回结果（sent>0），避免重复发送；
+        调用方可用 result.ok 判断是否整批送达。
 
         注意：面向用户的文案/异常一律不带图片直链，避免暴露服务器公网地址。
 
@@ -1863,27 +1954,27 @@ class OverstatsPlugin(Star):
         的既有策略一致。
         """
         if not (force or self._image_url_upload_enabled()):
-            return False
+            return None
         if not self._is_qq_official(event):
-            return False
+            return None
         payload = [data for data in imgs if data]
         if not payload:
-            return False
+            return None
         server = self._ensure_media_url_server()
         try:
             public_base = await server.start()
         except Exception as e:
             logger.warning(f'[Overstats] 图片直传服务启动失败，回退原生发送: {e}')
-            return False
+            return None
         if not public_base:
             logger.warning('[Overstats] 图片直传服务缺少公网地址，回退原生发送')
-            return False
+            return None
         urls: list[str] = []
         for data in payload:
             url = await server.publish(data)
             if not url:
                 logger.warning('[Overstats] 图片落盘为公网链接失败，回退原生发送')
-                return False
+                return None
             urls.append(url)
         stale = self._event_age_seconds(event) >= self._TIMEOUT_WARN_BEFORE
         # label 带上「主动」标记：超时场景走 srv_send_msg=True 直发
@@ -1898,27 +1989,16 @@ class OverstatsPlugin(Star):
         # 成功与失败的明细均由 send_images_by_url 汇总成一条日志，此处只在回退时补记动作
         if result.sent <= 0:
             logger.debug(f'[Overstats] URL 直传不可用[{command}]，回退原生发送')
-            return False
-        if record_cache:
-            # URL 直传绕过了 _build_image_chain，需补登记本地缓存，
-            # 否则回复超时后用户点「获取图片」取不回这张图。
-            await self._cache_images_for_recovery(event, payload, command)
-        return True
-
-    async def _cache_images_for_recovery(
-        self, event: AstrMessageEvent, imgs: list[bytes], command: str
-    ) -> None:
-        """把已通过 URL 直传发出的图片补登记到本地图片缓存索引。"""
-        if not (self._save_image_locally and self.temp_image_dir):
-            return
-        for data in imgs:
-            try:
-                digest = hashlib.sha1(data).hexdigest()[:16]
-                img_path = self.temp_image_dir / f'{digest}_{time.time_ns()}.png'
-                await self._write_image_atomic(img_path, data)
-                self._record_image_cache_sync(self._user_key(event), str(img_path), command)
-            except Exception as e:
-                logger.warning(f'[Overstats] URL 直传后登记图片缓存失败: {e}')
+            for url in urls:
+                await server.discard(url)
+            return None
+        # 已送达的图片立即删除静态服务上的副本（QQ 在 files 接口内已下载完成）；
+        # 失败的那几张留给 TTL 清理，避免误删平台仍可能重试拉取的文件。
+        for index, url in enumerate(urls, start=1):
+            if index not in result.failed:
+                await server.discard(url)
+        # 直传成功不落本地缓存：图片已送达，无需为「获取图片」保留副本。
+        return result
 
     @staticmethod
     async def _read_image_files(paths) -> list[bytes]:
@@ -2085,7 +2165,11 @@ class OverstatsPlugin(Star):
         return (None, {'error': 'retry_exhausted', 'message': '重试耗尽'}, 'retry_exhausted')
 
     async def _periodic_cleanup_loop(self):
-        """每日凌晨 4 点清理临时图片目录，保留最近 24 小时内的文件，并清理过期缓存索引"""
+        """每日凌晨 4 点兜底清理临时图片目录，并清理过期缓存索引。
+
+        正常路径下图片在发送成功时已被 _discard_sent_images 立即删除，这里只清理
+        发送失败/异常中断留下的残留（仍按 _IMAGE_CACHE_TTL 保留，供「获取图片」取回）。
+        """
         try:
             while True:
                 now = datetime.now()
@@ -2151,10 +2235,15 @@ class OverstatsPlugin(Star):
         await loop.run_in_executor(None, _write)
 
     async def _build_image_chain(self, event: AstrMessageEvent, img_bytes: bytes, fallback_text: str='', command: str=''):
-        """构建图片消息链（不含违规检测）。落盘改走 executor，避免同步 write_bytes 阻塞事件循环。"""
+        """构建图片消息链（不含违规检测），返回 (消息结果, 本地落盘路径或 None)。
+
+        落盘改走 executor，避免同步 write_bytes 阻塞事件循环。返回路径供调用方在
+        发送成功后立即删除（见 _discard_sent_images）；发送失败则保留供「获取图片」取回。
+        """
         if not img_bytes:
-            return self._plain_error_result(event, fallback_text or '❌ 图片生成失败')
+            return self._plain_error_result(event, fallback_text or '❌ 图片生成失败'), None
         try:
+            img_path = None
             if self._save_image_locally:
                 # 唯一文件名 + 原子写入：
                 # - sha1 前缀保留内容可读性，time_ns 后缀保证不同请求即使内容相同
@@ -2170,16 +2259,22 @@ class OverstatsPlugin(Star):
             # 富媒体消息（图片，msg_type=7）不支持 @：按 QQ 官方接口文档，
             # @ 组件在此类消息中不会被渲染，只会原样显示为 at 标签文本，故不带 @。
             chain = [Comp.Plain('\n' if not fallback_text else f'\n{fallback_text}\n'), image_comp]
-            return event.chain_result(chain)
+            return event.chain_result(chain), (str(img_path) if img_path else None)
         except Exception as e:
             logger.error(f'构建图片消息链时发生错误: {e}')
-            return self._plain_error_result(event, fallback_text or '❌ 机器人构建图片组件失败')
+            return self._plain_error_result(event, fallback_text or '❌ 机器人构建图片组件失败'), None
 
     async def _send_image_result(self, event: AstrMessageEvent, img_bytes: bytes, command: str, fallback_text: str=''):
-        """发送单张图片，自动捕获违规异常并封禁该指令。"""
-        if await self._try_send_images_by_url(event, [img_bytes], command):
+        """发送单张图片，自动捕获违规异常并封禁该指令。
+
+        投递结果由发送探针判定（框架会吞掉 event.send 的异常，见 _install_send_probe）：
+        确认送达才删除本地文件与缓存索引，未送达则保留给「获取图片」补发。
+        命中 _IMAGE_CACHE_KEEP_COMMANDS 的指令（「是区吗」判定书）不删，仍按 24 小时保留。
+        """
+        if await self._try_send_images_by_url(event, [img_bytes], command) is not None:
             return
-        result = await self._build_image_chain(event, img_bytes, fallback_text, command)
+        result, img_path = await self._build_image_chain(event, img_bytes, fallback_text, command)
+        self._install_send_probe(event)
         try:
             yield result
         except Exception as exc:
@@ -2190,6 +2285,8 @@ class OverstatsPlugin(Star):
                 yield event.plain_result(self._VIOLATION_BAN_MSG.format(command=command, remain='12小时'))
             else:
                 yield event.plain_result('❌ 发送图片失败，请稍后重试。')
+        else:
+            await self._discard_after_send(event, [img_path] if img_path else [], command)
 
     async def _send_cached_image_result(self, event: AstrMessageEvent, path: str, command: str):
         """补发「获取图片」单张：直接复用本地已缓存文件发送，只读不发写。
@@ -2201,12 +2298,14 @@ class OverstatsPlugin(Star):
         单张走本路径（与普通指令的单图消息结构一致：Plain('\\n') + 一张 Image.fromFileSystem）；
         两张及以上才合并为一条富媒体消息（见 _send_cached_images_result）。
         调用方需确保 path 已通过 _is_valid_cached_image_file 校验。
+        补发确认送达后同样立即删除该文件（与「发出即删」一致），未送达则保留可再次取回；
+        command 命中 _IMAGE_CACHE_KEEP_COMMANDS 时豁免（「是区吗」判定书要继续供「结果」复用）。
         """
+        self._install_send_probe(event)
         try:
             cached_bytes = await self._read_image_files([path])
-            if cached_bytes and await self._try_send_images_by_url(
-                event, cached_bytes, command, record_cache=False
-            ):
+            if cached_bytes and await self._try_send_images_by_url(event, cached_bytes, command) is not None:
+                await self._discard_after_send(event, [path], command)
                 return
             # 富媒体消息（图片，msg_type=7）不支持 @，故不带 @（同 _build_image_chain）。
             chain = [Comp.Plain('\n'), Comp.Image.fromFileSystem(path)]
@@ -2219,6 +2318,8 @@ class OverstatsPlugin(Star):
                 yield event.plain_result(self._VIOLATION_BAN_MSG.format(command=command, remain='12小时'))
             else:
                 yield event.plain_result('❌ 发送图片失败，请稍后重试。')
+        else:
+            await self._discard_after_send(event, [path], command)
 
     async def _send_cached_images_result(self, event: AstrMessageEvent, paths: list[str], command: str):
         """补发「获取图片」多张（≥2）：把本地缓存文件合并为一条富媒体消息发送。
@@ -2232,12 +2333,17 @@ class OverstatsPlugin(Star):
         上传/发送调用次数从 N 次降到 1 次，显著缩小「上传图片API返回None」的
         触发面与 5×30s 重试风暴的影响范围。单张请走 _send_cached_image_result。
         调用方需确保 paths 均通过 _is_valid_cached_image_file 校验。
+        补发确认送达后立即删除这批文件（与「发出即删」一致），未送达则保留可再次取回；
+        command 命中 _IMAGE_CACHE_KEEP_COMMANDS 时豁免（「是区吗」判定书要继续供「结果」复用）。
         """
+        self._install_send_probe(event)
         try:
             cached_bytes = await self._read_image_files(paths)
-            if cached_bytes and await self._try_send_images_by_url(
-                event, cached_bytes, command, record_cache=False
-            ):
+            url_result = await self._try_send_images_by_url(event, cached_bytes, command) if cached_bytes else None
+            if url_result is not None:
+                # 整批送达才删除；部分失败时整批保留，避免丢掉未送达的那几张
+                if url_result.ok:
+                    await self._discard_after_send(event, paths, command)
                 return
             # 富媒体消息（图片，msg_type=7）不支持 @，故不带 @（同 _build_image_chain）。
             chain = [Comp.Plain('\n')]
@@ -2252,12 +2358,16 @@ class OverstatsPlugin(Star):
                 yield event.plain_result(self._VIOLATION_BAN_MSG.format(command=command, remain='12小时'))
             else:
                 yield event.plain_result('❌ 发送图片失败，请稍后重试。')
+        else:
+            await self._discard_after_send(event, paths, command)
 
     async def _send_multiple_images_result(
         self, event: AstrMessageEvent, imgs_list: list[bytes], command: str, *, use_url: bool = True
     ):
-        if use_url and imgs_list and await self._try_send_images_by_url(event, imgs_list, command):
+        if use_url and imgs_list and await self._try_send_images_by_url(event, imgs_list, command) is not None:
             return
+        saved_paths: list[str] = []
+        self._install_send_probe(event)
         try:
             valid_images = [img for img in imgs_list if img]
             if not valid_images:
@@ -2272,6 +2382,7 @@ class OverstatsPlugin(Star):
                     # 同 _build_image_chain：唯一文件名 + 原子写，避免并发覆盖竞态与半截文件
                     await self._write_image_atomic(img_path, img_bytes)
                     self._record_image_cache_sync(self._user_key(event), str(img_path), command)
+                    saved_paths.append(str(img_path))
                     chain.append(Comp.Image.fromFileSystem(str(img_path)))
                 else:
                     chain.append(Comp.Image.fromBytes(img_bytes))
@@ -2285,6 +2396,9 @@ class OverstatsPlugin(Star):
                     yield event.plain_result(self._VIOLATION_BAN_MSG.format(command=command, remain='12小时'))
                 else:
                     yield self._plain_error_result(event, '❌ 发送图片失败')
+            else:
+                # 发送成功：立即删除本批本地文件与索引（不再保留 24 小时；豁免指令除外）
+                await self._discard_after_send(event, saved_paths, command)
         except Exception as e:
             logger.error(f'多图发送逻辑错误: {e}')
             yield self._plain_error_result(event, '❌ 多图发送失败')
@@ -2917,7 +3031,7 @@ class OverstatsPlugin(Star):
         imgs = imgs[:4]
         payload = [data for _name, data in imgs]
         # 测试指令不受开关限制，强制走 URL 直传；结果文案不回显图片直链（避免暴露公网地址）
-        if await self._try_send_images_by_url(event, payload, '多图测试2', force=True):
+        if await self._try_send_images_by_url(event, payload, '多图测试2', force=True) is not None:
             yield event.plain_result(f'✅ URL 直传完成（{len(payload)} 张，串行）')
             return
         yield event.plain_result('❌ URL 直传不可用，已回退原生发送（详细原因见日志）。')
@@ -2965,10 +3079,12 @@ class OverstatsPlugin(Star):
 
     @filter.command('获取图片', alias={'取图', 'ow取图', 'ow获取图片'})
     async def get_cached_image(self, event: AstrMessageEvent):
-        """补发本地缓存中未过期图片（图片本地保留 24 小时，群聊回复超时未收到时使用）。
+        """补发本地缓存中未过期图片（群聊回复超时未收到时使用）。
 
         群聊回复 msg_id 过期会导致图片投递失败，但图片已在本地生成并缓存；用户稍后 @机器人
         发送「获取图片」即可取回此前因超时未送达的**最近一张**图片。
+        注意：发送成功的图片会被立即删除（见 _discard_sent_images），因此缓存里实际只留存
+        发送失败的图片；「是区吗」判定书例外（要供「是区吗结果」反复复用），仍保留 24 小时。
         补发只读已存文件（_send_cached_image_result），不重复落盘、不重复登记索引，
         故不会因反复补发把同一图片追加进索引、占满每用户配额。
         """

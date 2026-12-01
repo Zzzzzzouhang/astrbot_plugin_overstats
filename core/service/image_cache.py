@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from ..domain.image_cache import (
     DEFAULT_TTL,
@@ -137,6 +137,30 @@ class ImageCacheService:
 
     def purge_user(self, user_key: str) -> None:
         self.prune_user(user_key)
+
+    def remove(self, user_key: str, paths: Iterable[str]) -> int:
+        """移除指定路径的索引条目（图片已成功投递、不再保留），返回移除条数。
+
+        只改内存并标脏，落盘由后台任务合并；文件本身由调用方删除。
+        """
+        targets = {str(p) for p in paths if p}
+        if not targets:
+            return 0
+        with self._lock:
+            self._load_locked()
+            entries = self._index.get(user_key)
+            if not entries:
+                return 0
+            kept = [e for e in entries if e.path not in targets]
+            removed = len(entries) - len(kept)
+            if not removed:
+                return 0
+            if kept:
+                self._index[user_key] = kept
+            else:
+                self._index.pop(user_key, None)
+            self._dirty = True
+        return removed
 
     def prune_all(self, now_ts: float | None = None) -> int:
         """清理全部过期条目（每日定时调用），返回被移除的条目数。"""

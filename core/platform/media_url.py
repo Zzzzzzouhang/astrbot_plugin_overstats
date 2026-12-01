@@ -186,6 +186,21 @@ class MediaURLServer:
             await asyncio.to_thread(self._prune_sync)
         return f"{base}/media/{name}"
 
+    async def discard(self, url: str) -> None:
+        """投递成功后立即删除已发布的文件（不保留到 TTL）。
+
+        安全性：QQ `/files` 接口以 url 上传时会同步下载并返回 file_info，调用返回即
+        代表平台侧已取到文件；此后消息只引用 media id，不再回源该链接。
+        链接只取最后一段文件名并校验白名单，非法输入直接忽略。
+        """
+        name = str(url or "").rstrip("/").rsplit("/", 1)[-1]
+        if not _NAME_RE.match(name):
+            return
+        try:
+            await asyncio.to_thread((self._root / name).unlink, missing_ok=True)
+        except OSError as exc:
+            logger.debug("[Overstats] 删除已投递图片失败: %s (%s)", name, exc)
+
     # ── 内部 ──────────────────────────────────────────────────
 
     async def _handle_get(self, request: web.Request) -> web.StreamResponse:
