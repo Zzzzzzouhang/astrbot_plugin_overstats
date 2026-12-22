@@ -262,6 +262,16 @@ class OverstatsPlugin(Star):
     _VIOLATION_BAN_SECONDS = 43200  # 12 小时
     _VIOLATION_BAN_FILE = "violation_bans.json"
     _VIOLATION_BAN_MSG = "⛔ 【极少数情况】您之前【{command}】查询返回的图片包含违规内容（来自qq官方接口返回提示，可能：违规id，等），该指令已被自动禁用{remain}。请勿再试，如有疑问请联系管理员：2338127903。"
+    # ponytail: 网易大神相关服务统一停服提示，调整可用功能只改这一处
+    _DASHEN_STOP_MSG = (
+        '因不可抗逆原因，机器人即日停止战绩及涉及网易大神的服务，感谢大家的喜爱与支持。\n'
+        '目前可用功能（可能需要维护）：ow百科、ow英雄、威能、商店、皮肤搜索、ow赛事、ow更新、ow活动、ow猜猜。\n'
+        '后续可能更新其他守望先锋功能，敬请期待\n'
+        '欢迎关注我的账号，在更新守望先锋动画\n'
+        '[b站]https://www.bilibili.com/video/BV1amUBzvEWv/\n'
+        '[抖音]https://www.iesdouyin.com/share/video/7720831683779398939/'
+    )
+
     _KEYWORD_MAP = {
         # 模式（pick率、强度图、段位分布）
         "快速": {"game_mode": "quick"},
@@ -3129,75 +3139,51 @@ class OverstatsPlugin(Star):
 
     @filter.command('今日总结', alias={'今日', '今日数据'})
     async def dashen_today(self, event: AstrMessageEvent, bnet_id: str = ''):
-        """生成过去 24 小时内的对局大数据总结卡片。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_summary.dashen_today(self, event, bnet_id)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('昨日总结', alias={'昨日', '昨日数据', '昨天数据'})
     async def dashen_yesterday(self, event: AstrMessageEvent, bnet_id: str = '', _skip_status_prompt: bool = False):
-        """统计并生成昨日战绩数据卡片。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_summary.dashen_yesterday(self, event, bnet_id, _skip_status_prompt)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('周度总结', alias={'本周总结', '本周数据', '本周'})
     async def dashen_week(self, event: AstrMessageEvent, bnet_id: str = ''):
-        """统计本周战绩大数据总结，耗时较长（约 30-60 秒）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_summary.dashen_week(self, event, bnet_id)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('大神数据', alias={'详情卡片', '战绩查询', '数据'})
     async def dashen_profile(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """查看玩家详情卡片（支持 快速/竞技 模式）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_players.dashen_profile(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('大神对局', alias={'最近对局', '战绩', '对局'})
     async def dashen_match(self, event: AstrMessageEvent, arg1: str = '', arg2: str = '', arg3: str = ''):
-        """查看最近对局列表；带序号时直接出该场单局详情（可与英雄名叠加）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_players.dashen_match(self, event, arg1, arg2, arg3)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('单局详细', alias={'单局', '单局详情'})
     async def dashen_match_detail(self, event: AstrMessageEvent, arg1: str = '', arg2: str = '', arg3: str = ''):
-        """查看指定序号的单局多图详细战绩（可加 锐评开/锐评关/全员关 控制开关）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_players.dashen_match_detail(self, event, arg1, arg2, arg3)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('历史段位', alias={'历届段位'})
     async def dashen_rank_history(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """追溯玩家的历史天梯段位记录（可选赛季范围）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_players.dashen_rank_history(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('同玩查询', alias={'开黑胜率'})
     async def dashen_sameplay(self, event: AstrMessageEvent, p1: str = '', p2: str = ''):
-        """深度分析两位玩家一同游玩开黑时的战绩与胜率。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_players.dashen_sameplay(self, event, p1, p2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('快速强度', alias={'快速强度指数'})
     async def quick_strength(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """评估玩家快速模式下的强度指数（可选对局数 3-12）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_charts.quick_strength(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('竞技强度', alias={'竞技强度指数'})
     async def competitive_strength(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """评估玩家竞技天梯模式下的强度指数（可选对局数 3-12）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_charts.competitive_strength(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('快速英雄云图', alias={'快速云图'})
     async def quick_hero_treemap(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """获取快速模式英雄使用率矩形树图（可选赛季）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_charts.quick_hero_treemap(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('竞技英雄云图', alias={'竞技云图'})
     async def competitive_hero_treemap(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """获取竞技模式英雄使用率矩形树图（可选赛季）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_charts.competitive_hero_treemap(self, event, arg1, arg2)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('威能')
     async def ow_hero_perk(self, event: AstrMessageEvent, hero_name: str):
@@ -3213,15 +3199,11 @@ class OverstatsPlugin(Star):
 
     @filter.command('省榜', alias={'排行'})
     async def ow_rank_leaderboard(self, event: AstrMessageEvent, province: str, role: str):
-        """获取指定地区的大神天梯省榜（位置：tank / dps / healer / open）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_info.ow_rank_leaderboard(self, event, province, role)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('绝活榜', alias={'英雄省榜'})
     async def ow_hero_leaderboard(self, event: AstrMessageEvent, province: str, hero: str, arg3: str = ''):
-        """获取指定地区特定英雄的大神专精绝活榜（可选开放队列模式）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_info.ow_hero_leaderboard(self, event, province, hero, arg3)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('ow百科', alias={'英雄百科', 'ow英雄百科', '百科'})
     async def ow_hero_wiki(self, event: AstrMessageEvent, arg1: str = '', arg2: str = '', arg3: str = ''):
@@ -3231,9 +3213,7 @@ class OverstatsPlugin(Star):
 
     @filter.command('英雄对比', alias={'ow英雄对比'})
     async def ow_hero_compare(self, event: AstrMessageEvent, arg1: str = '', arg2: str = '', arg3: str = '', arg4: str = '', arg5: str = ''):
-        """对比两名玩家指定英雄（缺省为双方时长前三）的核心指标。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_wiki.ow_hero_compare(self, event, arg1, arg2, arg3, arg4, arg5)):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('ow猜猜', alias={'猜猜', 'ow猜'})
     async def ow_guess(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
@@ -3295,51 +3275,19 @@ class OverstatsPlugin(Star):
 
     @filter.command('ow开庭', alias={'开庭'})
     async def ow_court(self, event: AstrMessageEvent, arg1: str = '', arg2: str = ''):
-        """OW 开庭：AI 对单局数据进行电竞法庭风格分析（测试阶段，仅白名单/管理员可用）。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_court.ow_court(self, event, arg1, arg2), heavy=True):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('ow是区吗', alias={'是区吗'})
     async def ow_shiqu(self, event: AstrMessageEvent, arg1: str = '', arg2: str = '', arg3: str = ''):
-        """OW 是区吗：展示上次判定结果。5 分钟内再次发送确认后开启新查询（分级 CD）。可加局数 1~25。"""
-        async for r in self._run_with_cmd_slot(event, lambda: features_court.ow_shiqu(self, event, arg1, arg2, arg3), heavy=True):
-            yield r
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('ow是区吗结果', alias={'是区吗结果'})
     async def ow_shiqu_result(self, event: AstrMessageEvent):
-        """OW 是区吗结果：返回上次生成的判定书图片。
-
-        不走并发控制（属 use_db=True 快速读取，不触发 LLM 扇出），与「获取图片」一致——
-        不占全局槽位、超限也不拒绝。
-        但仍写入后端地址上下文：特权独立地址开启时，取图与生成落在同一后端节点。
-        """
-        _token = _ACTIVE_BACKEND_URL.set(self._active_backend_url_for(self._is_privileged(event)))
-        try:
-            async for r in features_court.ow_shiqu_result(self, event):
-                yield r
-        finally:
-            try:
-                _ACTIVE_BACKEND_URL.reset(_token)
-            except ValueError:
-                pass
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('ow开庭结果', alias={'开庭结果'})
     async def ow_court_result(self, event: AstrMessageEvent):
-        """OW 开庭结果：返回上次开庭审理的判决书图片。
-
-        不走并发控制（属 use_db=True 快速读取，不触发 LLM 扇出），与「获取图片」一致——
-        不占全局槽位、超限也不拒绝。
-        但仍写入后端地址上下文：特权独立地址开启时，取图与生成落在同一后端节点。
-        """
-        _token = _ACTIVE_BACKEND_URL.set(self._active_backend_url_for(self._is_privileged(event)))
-        try:
-            async for r in features_court.ow_court_result(self, event):
-                yield r
-        finally:
-            try:
-                _ACTIVE_BACKEND_URL.reset(_token)
-            except ValueError:
-                pass
+        yield event.plain_result(self._DASHEN_STOP_MSG)
 
     @filter.command('owAI检测', alias={'AI检测'})
     async def ow_ai_test(self, event: AstrMessageEvent):
